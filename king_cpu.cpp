@@ -31,25 +31,30 @@ struct PairCounts {
   size_t het2hom1{0}; // second is het, first is homo
 };
 
-std::vector<std::string> readFam(const std::string &p) {
+struct Sample {
+  std::string fid{};
+  std::string iid{};
+};
+
+std::vector<Sample> readFam(const std::string &p) {
   std::ifstream in(p);
   // check if open
   if (!in.is_open()) {
     std::cerr << "could not open file: " << p << '\n';
     std::exit(1);
   }
-  std::vector<std::string> iids;
+  std::vector<Sample> samples;
   std::string line;
   while (std::getline(in, line)) {
     // make input stream
     std::istringstream s(line);
-    std::string fid, iid;
-    if (!(s >> fid >> iid))
+    Sample sample;
+    if (!(s >> sample.fid >> sample.iid))
       continue;
 
-    iids.push_back(iid);
+    samples.push_back(sample);
   }
-  return iids;
+  return samples;
 }
 
 bool isAutosome(std::string chrom) {
@@ -200,22 +205,24 @@ int main(int argc, char **argv) {
   }
   const std::string prefix{argv[1]};
 
-  auto iids = readFam(prefix + ".fam");
-  if (iids.empty()) {
+  auto samples = readFam(prefix + ".fam");
+  if (samples.empty()) {
     std::cerr << "no samples in " << prefix << ".fam\n";
     return 1;
   }
   auto bim = readBim(prefix + ".bim");
-  const size_t N = iids.size();
+  const size_t N = samples.size();
   auto raw = readBed(prefix + ".bed", bim, N);
   auto g = buildPlanes(raw, bim, N);
 
-  std::cout << "IID1\tIID2\tNSNP\tHETHET\tIBS0\tKINSHIP\n";
+  std::cout << "#FID1\tIID1\tFID2\tIID2\tNSNP\tHETHET\tIBS0\tKINSHIP\n";
   for (size_t a = 0; a < N; ++a) {
     for (size_t b = a + 1; b < N; ++b) {
       PairCounts c = countPair(g, a, b);
       double n = static_cast<double>(c.nsnp);
-      std::cout << iids[a] << '\t' << iids[b] << '\t' << c.nsnp << '\t'
+      std::cout << samples[a].fid << '\t' << samples[a].iid << '\t'
+                << samples[b].fid << '\t' << samples[b].iid << '\t' << c.nsnp
+                << '\t'
                 << c.hethet / n << '\t' << c.ibs0 / n << '\t'
                 << calculateKinship(c) << '\n';
     }
