@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -12,25 +14,47 @@ struct BimInfo {
   std::vector<size_t> keep{};
 };
 
-std::vector<std::string> readFam(const std::string &p) {
+struct Genotypes {
+
+  size_t N{0};
+  size_t W{0};
+
+  std::vector<uint64_t> hom{};
+  std::vector<uint64_t> r2h{};
+};
+
+struct PairCounts {
+  size_t nsnp{0};     // SNPs where neither is missing
+  size_t ibs0{0};     // opposite homo
+  size_t hethet{0};   // both het
+  size_t het1hom2{0}; // first is het, second is homo
+  size_t het2hom1{0}; // second is het, first is homo
+};
+
+struct Sample {
+  std::string fid{};
+  std::string iid{};
+};
+
+std::vector<Sample> readFam(const std::string &p) {
   std::ifstream in(p);
   // check if open
   if (!in.is_open()) {
     std::cerr << "could not open file: " << p << '\n';
     std::exit(1);
   }
-  std::vector<std::string> iids;
+  std::vector<Sample> samples;
   std::string line;
   while (std::getline(in, line)) {
     // make input stream
     std::istringstream s(line);
-    std::string fid, iid;
-    if (!(s >> fid >> iid))
+    Sample sample;
+    if (!(s >> sample.fid >> sample.iid))
       continue;
 
-    iids.push_back(iid);
+    samples.push_back(sample);
   }
-  return iids;
+  return samples;
 }
 
 bool isAutosome(std::string chrom) {
@@ -110,6 +134,70 @@ int genotypeCode(const std::vector<uint8_t> &raw, size_t bytes_per_snp,
   return (byte >> ((s % 4) * 2)) & 3;
 }
 
+Genotypes buildPlanes(const std::vector<uint8_t> &raw, const BimInfo &b,
+                      size_t N) {
+
+  size_t bytes_per_snp = (N + 3) / 4;
+  size_t M = b.keep.size();
+
+  Genotypes g;
+  g.N = N;
+  g.W = (M + 63) / 64;
+
+  g.hom.assign(g.N * g.W, 0);
+  g.r2h.assign(g.N * g.W, 0);
+
+  for (size_t v = 0; v < M; ++v) {
+    size_t word = v / 64;
+    uint64_t bit = uint64_t(1) << (v % 64);
+
+    for (size_t s = 0; s < N; ++s) {
+      int code = genotypeCode(raw, bytes_per_snp, b.keep[v], s);
+      if (code == 0 || code == 3)
+        g.hom[s * g.W + word] |= bit;
+      if (code == 2 || code == 3)
+        g.r2h[s * g.W + word] |= bit;
+    }
+  }
+
+  return g;
+}
+
+PairCounts countPair(const Genotypes &g, size_t a, size_t b) {
+  PairCounts c;
+  for (size_t w = 0; w < g.W; ++w) {
+    uint64_t hom_a = g.hom[a * g.W + w];
+    uint64_t r2h_a = g.r2h[a * g.W + w];
+    uint64_t hom_b = g.hom[b * g.W + w];
+    uint64_t r2h_b = g.r2h[b * g.W + w];
+
+    // het = has the second allele, but is not homozygous
+    uint64_t het_a = r2h_a & ~hom_a;
+    uint64_t het_b = r2h_b & ~hom_b;
+
+    // a genotype is present if either of its two bits is set
+    c.nsnp += __builtin_popcountll((hom_a | r2h_a) & (hom_b | r2h_b));
+    // both homozygous, for different alleles
+    c.ibs0 += __builtin_popcountll(hom_a & hom_b & (r2h_a ^ r2h_b));
+    c.hethet += __builtin_popcountll(het_a & het_b);
+    c.het1hom2 += __builtin_popcountll(het_a & hom_b);
+    c.het2hom1 += __builtin_popcountll(het_b & hom_a);
+  }
+  return c;
+}
+
+double calculateKinship(const PairCounts &pc) {
+  double het_a = pc.hethet + pc.het1hom2;
+  double het_b = pc.hethet + pc.het2hom1;
+  double kinship = NAN;
+
+  if (!(het_a == 0 || het_b == 0)) {
+    kinship = 0.5 - (4.0 * pc.ibs0 + pc.het1hom2 + pc.het2hom1) / (4.0 * std::min(het_a, het_b));
+  }
+
+  return kinship;
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     std::cerr << "usage: " << argv[0] << " <bfile prefix>\n";
@@ -117,28 +205,26 @@ int main(int argc, char **argv) {
   }
   const std::string prefix{argv[1]};
 
-  auto iids = readFam(prefix + ".fam");
-  if (iids.empty()) {
+  auto samples = readFam(prefix + ".fam");
+  if (samples.empty()) {
     std::cerr << "no samples in " << prefix << ".fam\n";
     return 1;
   }
   auto bim = readBim(prefix + ".bim");
-  auto raw = readBed(prefix + ".bed", bim, iids.size());
+  const size_t N = samples.size();
+  auto raw = readBed(prefix + ".bed", bim, N);
+  auto g = buildPlanes(raw, bim, N);
 
-  const size_t N = iids.size();
-  const size_t bytes_per_snp = (N + 3) / 4;
-
-  // Dump the genotype matrix, one row per sample, in the same format as
-  // test/expected.txt. PLINK code -> character:
-  //   0 (00) hom A1 -> '0'    1 (01) missing -> '.'
-  //   2 (10) het    -> '1'    3 (11) hom A2  -> '2'
-  const char symbol[4] = {'0', '.', '1', '2'};
-
-  std::cout << N << " samples, " << bim.count << " SNPs\n";
-  for (size_t s = 0; s < N; ++s) {
-    std::cout << iids[s] << '\t';
-    for (size_t v = 0; v < bim.count; ++v)
-      std::cout << symbol[genotypeCode(raw, bytes_per_snp, v, s)];
-    std::cout << '\n';
+  std::cout << "#FID1\tIID1\tFID2\tIID2\tNSNP\tHETHET\tIBS0\tKINSHIP\n";
+  for (size_t a = 0; a < N; ++a) {
+    for (size_t b = a + 1; b < N; ++b) {
+      PairCounts c = countPair(g, a, b);
+      double n = static_cast<double>(c.nsnp);
+      std::cout << samples[a].fid << '\t' << samples[a].iid << '\t'
+                << samples[b].fid << '\t' << samples[b].iid << '\t' << c.nsnp
+                << '\t'
+                << c.hethet / n << '\t' << c.ibs0 / n << '\t'
+                << calculateKinship(c) << '\n';
+    }
   }
 }
