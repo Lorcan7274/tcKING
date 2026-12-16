@@ -1,6 +1,17 @@
 #include "king_common.h"
 #include <cstdint>
 
+// stop with the file, line and reason if a CUDA call fails
+#define CK(x)                                                                  \
+  do {                                                                         \
+    cudaError_t e = (x);                                                       \
+    if (e != cudaSuccess) {                                                    \
+      std::cerr << __FILE__ << ':' << __LINE__ << ' ' << cudaGetErrorString(e) \
+                << '\n';                                                       \
+      std::exit(1);                                                            \
+    }                                                                          \
+  } while (0)
+
 __global__ void kernel(const uint64_t *hom, const uint64_t *r2h,
                        PairCounts *out, const size_t N, const size_t W) {
   unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -48,13 +59,13 @@ __host__ void callKernel(uint64_t *hom, uint64_t *r2h, PairCounts *out,
   uint64_t *hom_d, *r2h_d;
   PairCounts *out_d;
 
-  cudaMalloc(&hom_d, homDataSize);
-  cudaMalloc(&r2h_d, r2hDataSize);
-  cudaMalloc(&out_d, outDataSize);
+  CK(cudaMalloc(&hom_d, homDataSize));
+  CK(cudaMalloc(&r2h_d, r2hDataSize));
+  CK(cudaMalloc(&out_d, outDataSize));
 
   // copy to gpu
-  cudaMemcpy(hom_d, hom, homDataSize, cudaMemcpyHostToDevice);
-  cudaMemcpy(r2h_d, r2h, r2hDataSize, cudaMemcpyHostToDevice);
+  CK(cudaMemcpy(hom_d, hom, homDataSize, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(r2h_d, r2h, r2hDataSize, cudaMemcpyHostToDevice));
 
   // call kernel
 
@@ -62,14 +73,20 @@ __host__ void callKernel(uint64_t *hom, uint64_t *r2h, PairCounts *out,
   dim3 grid((N * N + block.x - 1) / block.x);
 
   kernel<<<grid, block>>>(hom_d, r2h_d, out_d, N, W);
+
+  cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess) {
+    std::cerr << "Error: " << cudaGetErrorString(e);
+    std::exit(1);
+  }
   // copy back out
 
-  cudaMemcpy(out, out_d, outDataSize, cudaMemcpyDeviceToHost);
+  CK(cudaMemcpy(out, out_d, outDataSize, cudaMemcpyDeviceToHost));
 
   // free memory
-  cudaFree(hom_d);
-  cudaFree(r2h_d);
-  cudaFree(out_d);
+  CK(cudaFree(hom_d));
+  CK(cudaFree(r2h_d));
+  CK(cudaFree(out_d));
 }
 
 int main(int argc, char **argv) {
