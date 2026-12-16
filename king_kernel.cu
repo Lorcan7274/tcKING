@@ -13,38 +13,45 @@
   } while (0)
 
 __global__ void kernel(const uint64_t *hom, const uint64_t *r2h,
-                       PairCounts *out, const size_t N, const size_t W) {
-  unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < N * N) {
+                       const uint2 *tiles, PairCounts *out, const size_t N,
+                       const size_t W) {
 
-    // flat to 2D
-    int a = i / N;
-    int b = i % N;
+  const size_t T = 16;
 
-    // to avoid duplicates only count pairs where b > a
-    if (a < b) {
+  uint2 tile = tiles[blockIdx.x];
 
-      PairCounts c;
-      for (size_t w = 0; w < W; ++w) {
-        uint64_t hom_a = hom[a * W + w];
-        uint64_t r2h_a = r2h[a * W + w];
-        uint64_t hom_b = hom[b * W + w];
-        uint64_t r2h_b = r2h[b * W + w];
+  // flat to 2D
+  int row = threadIdx.x / T;
+  int col = threadIdx.x % T;
 
-        // het = has the second allele, but is not homozygous
-        uint64_t het_a = r2h_a & ~hom_a;
-        uint64_t het_b = r2h_b & ~hom_b;
+  size_t a = tile.x * T + row;
+  size_t b = tile.y * T + col;
 
-        // a genotype is present if either of its two bits is set
-        c.nsnp += __popcll((hom_a | r2h_a) & (hom_b | r2h_b));
-        // both homozygous, for different alleles
-        c.ibs0 += __popcll(hom_a & hom_b & (r2h_a ^ r2h_b));
-        c.hethet += __popcll(het_a & het_b);
-        c.het1hom2 += __popcll(het_a & hom_b);
-        c.het2hom1 += __popcll(het_b & hom_a);
-      }
-      out[i] = c;
+  // to avoid duplicates only count pairs where b > a
+  //
+  if (a < b && b < N) {
+
+    PairCounts c;
+
+    for (size_t w = 0; w < W; ++w) {
+      uint64_t hom_a = hom[a * W + w];
+      uint64_t r2h_a = r2h[a * W + w];
+      uint64_t hom_b = hom[b * W + w];
+      uint64_t r2h_b = r2h[b * W + w];
+
+      // het = has the second allele, but is not homozygous
+      uint64_t het_a = r2h_a & ~hom_a;
+      uint64_t het_b = r2h_b & ~hom_b;
+
+      // a genotype is present if either of its two bits is set
+      c.nsnp += __popcll((hom_a | r2h_a) & (hom_b | r2h_b));
+      // both homozygous, for different alleles
+      c.ibs0 += __popcll(hom_a & hom_b & (r2h_a ^ r2h_b));
+      c.hethet += __popcll(het_a & het_b);
+      c.het1hom2 += __popcll(het_a & hom_b);
+      c.het2hom1 += __popcll(het_b & hom_a);
     }
+    out[a * N + b] = c;
   }
 }
 
@@ -67,12 +74,28 @@ __host__ void callKernel(uint64_t *hom, uint64_t *r2h, PairCounts *out,
   CK(cudaMemcpy(hom_d, hom, homDataSize, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(r2h_d, r2h, r2hDataSize, cudaMemcpyHostToDevice));
 
+  const size_t T = 16;
+  size_t numTiles = (N + T - 1) / T;
+
+  std::vector<uint2> tiles;
+  for (size_t ti = 0; ti < numTiles; ++ti) {
+    for (size_t tj = ti; tj < numTiles; ++tj) {
+      tiles.push_back(make_uint2(ti, tj));
+    }
+  }
+
+  uint2 *tiles_d;
+  size_t tiles_dDataSize = sizeof(uint2) * tiles.size();
+  CK(cudaMalloc(&tiles_d, tiles_dDataSize));
+  CK(cudaMemcpy(tiles_d, tiles.data(), tiles_dDataSize,
+                cudaMemcpyHostToDevice));
+
   // call kernel
 
   dim3 block(256);
-  dim3 grid((N * N + block.x - 1) / block.x);
+  dim3 grid(tiles.size());
 
-  kernel<<<grid, block>>>(hom_d, r2h_d, out_d, N, W);
+  kernel<<<grid, block>>>(hom_d, r2h_d, tiles_d, out_d, N, W);
 
   cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) {
@@ -87,6 +110,7 @@ __host__ void callKernel(uint64_t *hom, uint64_t *r2h, PairCounts *out,
   CK(cudaFree(hom_d));
   CK(cudaFree(r2h_d));
   CK(cudaFree(out_d));
+  CK(cudaFree(tiles_d));
 }
 
 int main(int argc, char **argv) {
