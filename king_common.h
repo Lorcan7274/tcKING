@@ -17,11 +17,11 @@ struct BimInfo {
 
 struct Genotypes {
 
-  size_t N{0};
-  size_t W{0};
+  size_t numSamples{0};
+  size_t wordsPerSample{0};
 
   std::vector<uint64_t> hom{};
-  std::vector<uint64_t> r2h{};
+  std::vector<uint64_t> hasA2{};
 };
 
 struct PairCounts {
@@ -99,7 +99,7 @@ inline BimInfo readBim(const std::string &p) {
 }
 
 inline std::vector<uint8_t> readBed(const std::string &p, const BimInfo &b,
-                                    size_t N) {
+                                    size_t numSamples) {
   std::ifstream in(p, std::ios::binary);
   // check if open
   if (!in.is_open()) {
@@ -107,7 +107,7 @@ inline std::vector<uint8_t> readBed(const std::string &p, const BimInfo &b,
     std::exit(1);
   }
 
-  size_t bytes_per_snp = (N + 3) / 4;
+  size_t bytes_per_snp = (numSamples + 3) / 4;
   size_t total_bytes = 3 + bytes_per_snp * b.count;
   std::vector<uint8_t> raw(total_bytes);
 
@@ -138,28 +138,28 @@ inline int genotypeCode(const std::vector<uint8_t> &raw, size_t bytes_per_snp,
 }
 
 inline Genotypes buildPlanes(const std::vector<uint8_t> &raw, const BimInfo &b,
-                             size_t N) {
+                             size_t numSamples) {
 
-  size_t bytes_per_snp = (N + 3) / 4;
-  size_t M = b.keep.size();
+  size_t bytes_per_snp = (numSamples + 3) / 4;
+  size_t numSnps = b.keep.size();
 
   Genotypes g;
-  g.N = N;
-  g.W = (M + 63) / 64;
+  g.numSamples = numSamples;
+  g.wordsPerSample = (numSnps + 63) / 64;
 
-  g.hom.assign(g.N * g.W, 0);
-  g.r2h.assign(g.N * g.W, 0);
+  g.hom.assign(g.numSamples * g.wordsPerSample, 0);
+  g.hasA2.assign(g.numSamples * g.wordsPerSample, 0);
 
-  for (size_t v = 0; v < M; ++v) {
+  for (size_t v = 0; v < numSnps; ++v) {
     size_t word = v / 64;
     uint64_t bit = uint64_t(1) << (v % 64);
 
-    for (size_t s = 0; s < N; ++s) {
+    for (size_t s = 0; s < numSamples; ++s) {
       int code = genotypeCode(raw, bytes_per_snp, b.keep[v], s);
       if (code == 0 || code == 3)
-        g.hom[s * g.W + word] |= bit;
+        g.hom[s * g.wordsPerSample + word] |= bit;
       if (code == 2 || code == 3)
-        g.r2h[s * g.W + word] |= bit;
+        g.hasA2[s * g.wordsPerSample + word] |= bit;
     }
   }
 
