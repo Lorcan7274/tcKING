@@ -10,6 +10,11 @@
 #include <string>
 #include <vector>
 
+constexpr size_t BITS_PER_WORD = 64;                                  // one uint64_t
+constexpr size_t MMA_SAMPLES = 8;                                     // rows (and columns) per bmma_sync
+constexpr size_t MMA_BITS_PER_SAMPLE = 128;                           // bits per sample per bmma_sync
+constexpr size_t WORDS_PER_MMA = MMA_BITS_PER_SAMPLE / BITS_PER_WORD; // how many uint64s are taken per sample for one bmma_sync
+
 struct BimInfo {
   size_t count{0};
   std::vector<size_t> keep{};
@@ -19,6 +24,7 @@ struct Genotypes {
 
   size_t numSamples{0};
   size_t wordsPerSample{0};
+  size_t paddedSamples{0};
 
   std::vector<uint64_t> hom{};
   std::vector<uint64_t> hasA2{};
@@ -36,6 +42,10 @@ struct Sample {
   std::string fid{};
   std::string iid{};
 };
+
+constexpr size_t roundUp(size_t n, size_t multiple) {
+  return (n + multiple - 1) / multiple * multiple;
+}
 
 inline std::vector<Sample> readFam(const std::string &p) {
   std::ifstream in(p);
@@ -145,10 +155,11 @@ inline Genotypes buildPlanes(const std::vector<uint8_t> &raw, const BimInfo &b,
 
   Genotypes g;
   g.numSamples = numSamples;
-  g.wordsPerSample = (numSnps + 63) / 64;
+  g.wordsPerSample = roundUp(numSnps, MMA_BITS_PER_SAMPLE) / BITS_PER_WORD;
+  g.paddedSamples = roundUp(numSamples, MMA_SAMPLES);
 
-  g.hom.assign(g.numSamples * g.wordsPerSample, 0);
-  g.hasA2.assign(g.numSamples * g.wordsPerSample, 0);
+  g.hom.assign(g.paddedSamples * g.wordsPerSample, 0);
+  g.hasA2.assign(g.paddedSamples * g.wordsPerSample, 0);
 
   for (size_t v = 0; v < numSnps; ++v) {
     size_t word = v / 64;
